@@ -157,6 +157,15 @@ string TransferGraphManager::TransferPlanToString() const {
 	return ss.str();
 }
 
+// A filter or projection may still wrap DuckDB's empty scan after binding.
+static bool IsEmptyTransferInput(const LogicalOperator &op) {
+	auto input = &op;
+	while (input->type == LogicalOperatorType::LOGICAL_FILTER || input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		input = input->children[0].get();
+	}
+	return input->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT;
+}
+
 void TransferGraphManager::PrepareTransferKeys() {
 	// The RPT strategy assigns a leader per equality class and schedules
 	// keys individually. Its private view does not change the shared graph.
@@ -177,8 +186,10 @@ void TransferGraphManager::PrepareTransferKeys() {
 				for (idx_t i = 0; i < edge.KeyCount(); i++) {
 					keys.emplace_back(edge.return_types[i], edge.left_table, edge.left_bindings[i], edge.right_table,
 					                  edge.right_bindings[i]);
-					keys.back().protect_left = edge.protect_left;
-					keys.back().protect_right = edge.protect_right;
+					// A host-supplied empty input has no rows to probe. Waiting for
+					// an incoming filter would only delay its own runtime build.
+					keys.back().protect_left = edge.protect_left || IsEmptyTransferInput(edge.left_table);
+					keys.back().protect_right = edge.protect_right || IsEmptyTransferInput(edge.right_table);
 				}
 			}
 		}

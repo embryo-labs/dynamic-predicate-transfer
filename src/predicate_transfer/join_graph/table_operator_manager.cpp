@@ -5,6 +5,7 @@
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
@@ -244,6 +245,17 @@ bool TableOperatorManager::NeedsResultBinding(const LogicalOperator &op) const {
 
 idx_t TableOperatorManager::GetScalarTableIndex(const LogicalOperator &op) {
 	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT: {
+		// DuckDB retains the replaced scan's bindings. Its runtime build can
+		// supply transfer keys just like an ordinary scan that yields no rows.
+		const auto &columns = op.Cast<LogicalEmptyResult>().bindings;
+		if (!columns.empty() && std::all_of(columns.begin(), columns.end(), [&](const ColumnBinding &column) {
+			    return column.table_index == columns.front().table_index;
+		    })) {
+			return columns.front().table_index.index;
+		}
+		return DConstants::INVALID_INDEX;
+	}
 	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
 	case LogicalOperatorType::LOGICAL_WINDOW:
 	case LogicalOperatorType::LOGICAL_CHUNK_GET:
