@@ -56,9 +56,6 @@ void RptExtension::Load(ExtensionLoader &loader) {
 	LoadInternal(loader);
 }
 
-void RptExtension::RptPreOptimizeFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan) {
-}
-
 void RptExtension::RptOptimizeFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan) {
 	bool enabled = true;
 	input.context.TryGetCurrentSetting("rpt_enabled", enabled);

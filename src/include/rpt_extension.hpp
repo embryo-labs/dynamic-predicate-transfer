@@ -10,10 +10,7 @@ class RptExtension : public OptimizerExtension {
 public:
 	RptExtension() {
 		optimize_function = RptOptimizeFunction;
-		pre_optimize_function = RptPreOptimizeFunction;
 	}
-
-	static void RptPreOptimizeFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan);
 
 	static void RptOptimizeFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan);
 
