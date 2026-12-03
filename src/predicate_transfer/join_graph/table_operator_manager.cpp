@@ -296,21 +296,9 @@ static bool IsColumnComparison(const JoinCondition &condition, ExpressionType co
 // Two-pass extraction
 //===--------------------------------------------------------------------===//
 //
-// Conceptual model: PT cuts the plan tree at every inner equi-join boundary.
-// The children of those joins are exactly the table operators; everything
-// between joins (FILTER, PROJECTION, AGG, CROSS_PRODUCT, MARK JOIN, …) is
-// just *part of* the table operator subtree on that side.
-//
-//   Pass 1 — CollectJoins: walk the tree, collect inner equi-joins into
-//     join_operators, and mark every operator whose subtree contains at
-//     least one inner equi-join in contains_join_set_.
-//
-//   Pass 2 — CollectTableOperators: any subtree NOT in contains_join_set_
-//     becomes a table operator (admitted at its root). When descending
-//     through contains_join_set_ operators, record PROJECTION/AGG renames
-//     so upstream join conditions can resolve through to the admitted
-//     subtree's table_index.
-//
+// CollectJoins records eligible join predicates and marks the subtrees that
+// contain a boundary. CollectTableOperators then resolves their keys through
+// transparent operators and registers the subtrees that can send or receive.
 bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
 		return false;
@@ -430,7 +418,9 @@ void TableOperatorManager::RecordRenameOneLevel(LogicalOperator &op) {
 }
 
 static bool IsTransparentForTableOp(const LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+	// A key belongs to one input of a Cartesian product. Building on the
+	// product would materialize the same key once for every row on the other side.
+	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		return true;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
@@ -608,7 +598,7 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op) {
 	}
 	if (!contains_join_set_.count(&op)) {
 		// Maximal subtree without an inner equi-join, rooted at a non-
-		// transparent operator (FILTER, GET, CHUNK_GET, CROSS_PRODUCT, MARK
+		// transparent operator (FILTER, GET, CHUNK_GET, MARK
 		// JOIN, OUTER JOIN, …). Admit it.
 		AddTableOperator(op);
 		return;
