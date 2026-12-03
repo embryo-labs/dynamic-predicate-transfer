@@ -433,6 +433,17 @@ static bool IsTransparentForTableOp(const LogicalOperator &op) {
 		auto &agg = op.Cast<LogicalAggregate>();
 		return !agg.groups.empty();
 	}
+	// A null-safe join can forward a column used in a separate ordinary
+	// equality. Its own keys must still match NULL to NULL at the join.
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		return join.join_type == JoinType::INNER && !join.conditions.empty() &&
+		       std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
+			       return condition.IsComparison() && condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
+			              condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+			              condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+		       });
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
 		// Input keys cover every matching pair. Keep the theta predicate in
 		// the join and use its inputs for transfers on other equality edges.
