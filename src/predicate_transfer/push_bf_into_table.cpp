@@ -1,5 +1,7 @@
 #include "predicate_transfer/push_bf_into_table.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 
 #include <algorithm>
@@ -76,9 +78,49 @@ static bool PushFilterIntoJoinScan(unique_ptr<LogicalOperator> &op, bool build) 
 	return false;
 }
 
+// Grouping on unchanged columns preserves their key set. Build once per group
+// while leaving the incoming probe below the grouping operator.
+static void BuildOnDistinctGroups(unique_ptr<LogicalOperator> &op) {
+	auto &group = op->Cast<LogicalAggregate>();
+	if (group.groups.empty() || !group.expressions.empty() || !group.grouping_functions.empty() ||
+	    group.grouping_sets.size() > 1 ||
+	    (!group.grouping_sets.empty() && group.grouping_sets[0].size() != group.groups.size()) ||
+	    !TableOperatorManager::CheckLogicalCreateBF(*group.children[0])) {
+		return;
+	}
+	auto &builder = group.children[0]->Cast<LogicalCreateBF>();
+	for (auto &plan : builder.filter_plans) {
+		if (plan->exact_row_ids) {
+			return;
+		}
+	}
+	vector<ColumnBinding> outputs;
+	for (auto &expr : builder.expressions) {
+		auto &key = expr->Cast<BoundColumnRefExpression>();
+		auto match = std::find_if(group.groups.begin(), group.groups.end(), [&](const unique_ptr<Expression> &entry) {
+			return entry->Equals(key);
+		});
+		if (match == group.groups.end()) {
+			return;
+		}
+		outputs.emplace_back(group.group_index, ProjectionIndex(match - group.groups.begin()));
+	}
+	for (idx_t i = 0; i < outputs.size(); i++) {
+		builder.expressions[i]->Cast<BoundColumnRefExpression>().BindingMutable() = outputs[i];
+	}
+	builder.UpdateBindings();
+	auto create = std::move(group.children[0]);
+	group.children[0] = std::move(create->children[0]);
+	create->children[0] = std::move(op);
+	op = std::move(create);
+}
+
 void RPTPushUseBFIntoTable::TryOptimize(unique_ptr<LogicalOperator> &op) {
 	if (op->children.empty()) {
 		return;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		BuildOnDistinctGroups(op);
 	}
 	if (TableOperatorManager::CheckLogicalCreateBF(*op)) {
 		op->Cast<LogicalCreateBF>().use_table_filter_bf = true;
