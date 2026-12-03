@@ -286,6 +286,12 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 	}
 }
 
+static bool IsColumnComparison(const JoinCondition &condition, ExpressionType comparison) {
+	return condition.IsComparison() && condition.GetComparisonType() == comparison &&
+	       condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+	       condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+}
+
 //===--------------------------------------------------------------------===//
 // Two-pass extraction
 //===--------------------------------------------------------------------===//
@@ -320,10 +326,8 @@ bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
 	default:
 		return false;
 	}
-	return std::any_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &jc) {
-		return jc.IsComparison() && jc.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
-		       jc.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-		       jc.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+	return std::any_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
+		return IsColumnComparison(condition, ExpressionType::COMPARE_EQUAL);
 	});
 }
 
@@ -433,15 +437,12 @@ static bool IsTransparentForTableOp(const LogicalOperator &op) {
 		auto &agg = op.Cast<LogicalAggregate>();
 		return !agg.groups.empty();
 	}
-	// A null-safe join can forward a column used in a separate ordinary
-	// equality. Its own keys must still match NULL to NULL at the join.
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// Trace outer equality keys through the inputs. The join handles NULL matches itself.
 		auto &join = op.Cast<LogicalComparisonJoin>();
 		return join.join_type == JoinType::INNER && !join.conditions.empty() &&
 		       std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
-			       return condition.IsComparison() && condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
-			              condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-			              condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+			       return IsColumnComparison(condition, ExpressionType::COMPARE_NOT_DISTINCT_FROM);
 		       });
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
