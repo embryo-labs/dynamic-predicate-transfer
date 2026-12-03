@@ -6,6 +6,7 @@
 #include "include/predicate_transfer/operator/logical_use_bf.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 
 namespace duckdb {
@@ -43,6 +44,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          Value::BOOLEAN(true));
 	config.AddExtensionOption("rpt_dynamic_abandon", "Abandon unselective filter construction and replay the input pipeline",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("rpt_outer_preaggregation", "Preaggregate eligible outer joins before predicate transfer",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	PlannerExtension preaggregation;
+	preaggregation.post_bind_function = RptExtension::PreaggregateOuterJoins;
+	config.GetCallbackManager().Register(std::move(preaggregation));
 	config.GetCallbackManager().Register(RptExtension());
 	auto create_extension = make_uniq<LogicalCreateBF::OperatorExtension>();
 	create_extension->Bind = DeclineBind;

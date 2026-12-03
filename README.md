@@ -28,6 +28,8 @@ LOAD 'build/release/extension/rpt/rpt.duckdb_extension';
 .read examples/three_way_join.sql
 ```
 
+By default, RPT+ also preaggregates eligible outer joins before planning transfers. Set `rpt_outer_preaggregation = false` to run predicate transfer alone.
+
 ## Baselines
 
 - [Robust Predicate Transfer (RPT)](https://github.com/embryo-labs/Robust-Predicate-Transfer)

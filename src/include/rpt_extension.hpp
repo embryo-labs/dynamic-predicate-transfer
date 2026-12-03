@@ -6,11 +6,15 @@
 
 namespace duckdb {
 
+struct PlannerExtensionInput;
+
 class RptExtension : public OptimizerExtension {
 public:
 	RptExtension() {
 		optimize_function = RptOptimizeFunction;
 	}
+
+	static void PreaggregateOuterJoins(PlannerExtensionInput &input, BoundStatement &statement);
 
 	static void RptOptimizeFunction(OptimizerExtensionInput &input, duckdb::unique_ptr<LogicalOperator> &plan);
 
