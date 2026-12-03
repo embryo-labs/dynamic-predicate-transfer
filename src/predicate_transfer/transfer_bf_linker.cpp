@@ -9,28 +9,110 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 
 namespace duckdb {
 
-void TransferBFLinker::LinkBFOperators(LogicalOperator &op) {
+void TransferBFLinker::LinkBFOperators(unique_ptr<LogicalOperator> &op) {
 	state = State::COLLECT_BF_CREATORS;
-	VisitOperator(op);
+	VisitOperator(*op);
 
-	state = State::LINK_BF_USERS;
-	VisitOperator(op);
+	LinkUsers(op);
 
 	state = State::CLEAN_USELESS_OPERATORS;
-	VisitOperator(op);
+	VisitOperator(*op);
 
 	state = State::UPDATE_MIN_MAX_BINDING;
-	VisitOperator(op);
+	VisitOperator(*op);
 }
 
-void TransferBFLinker::VisitOperator(LogicalOperator &op) {
-	VisitOperatorInternal(op);
+void TransferBFLinker::LinkUsers(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		LinkUsers(child);
+	}
+	if (!TableOperatorManager::CheckLogicalUseBF(*op)) {
+		return;
+	}
+	auto id = op->Cast<LogicalUseBF>().filter_plan->plan_id;
+	auto creator = bf_creators.find(id);
+	if (creator != bf_creators.end()) {
+		useful_creator.insert(creator->second);
+		LinkProbe(op, *creator->second);
+	}
 }
-void TransferBFLinker::VisitOperatorInternal(LogicalOperator &op) {
+
+// Distribute only when at least one branch can use a storage filter. Keep probes
+// above other branches, where joins, grouping and transfer builds retain their inputs.
+static bool HasUnionScan(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		return op.Cast<LogicalGet>().function.filter_pushdown;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		for (const auto &expr : op.expressions) {
+			if (expr->IsVolatile() || expr->CanThrow()) {
+				return false;
+			}
+		}
+		// The linker resolves aliases and validates casts on this unary path.
+		auto *child = op.children[0].get();
+		return child->type != LogicalOperatorType::LOGICAL_UNION && HasUnionScan(*child);
+	}
+	case LogicalOperatorType::LOGICAL_UNION:
+		return op.Cast<LogicalSetOperation>().setop_all &&
+		       std::any_of(op.children.begin(), op.children.end(),
+		                   [](const unique_ptr<LogicalOperator> &child) { return HasUnionScan(*child); });
+	default:
+		return false;
+	}
+}
+
+void TransferBFLinker::LinkProbe(unique_ptr<LogicalOperator> &op, LogicalCreateBF &creator) {
+	auto &probe = op->Cast<LogicalUseBF>();
+	probe.related_create_bf = &creator;
+	auto &input = *probe.children[0];
+	if (input.type != LogicalOperatorType::LOGICAL_UNION || !creator.use_table_filter_bf ||
+	    probe.filter_plan->exact_row_ids || !HasUnionScan(input)) {
+		return;
+	}
+	// A union exposes its children's columns by position. Give each reader its
+	// own scan binding; PhysicalCreateBF shares the filter for identical build columns.
+	auto &set = input.Cast<LogicalSetOperation>();
+	vector<idx_t> positions;
+	for (auto &expr : probe.expressions) {
+		auto &key = expr->Cast<BoundColumnRefExpression>().Binding();
+		if (key.table_index != set.table_index || key.column_index >= set.column_count) {
+			return;
+		}
+		positions.push_back(key.column_index);
+	}
+	const auto source = creator.filter_plans[FindPlanIndex(probe.filter_plan, creator.filter_plans)];
+	for (idx_t i = 0; i < set.children.size(); i++) {
+		auto &branch = set.children[i];
+		auto bindings = branch->GetColumnBindings();
+		auto plan = i == 0 ? source : make_shared_ptr<FilterPlan>(*source);
+		for (idx_t k = 0; k < positions.size(); k++) {
+			plan->apply[k] = bindings[positions[k]];
+		}
+		if (i != 0) {
+			plan->plan_id = next_plan_id++;
+			creator.AddFilterPlan(plan);
+		}
+		auto reader = make_uniq<LogicalUseBF>(plan);
+		reader->use_table_filter_bf = HasUnionScan(*branch);
+		if (branch->has_estimated_cardinality) {
+			reader->SetEstimatedCardinality(branch->estimated_cardinality);
+		}
+		reader->AddChild(std::move(branch));
+		branch = std::move(reader);
+		LinkProbe(branch, creator);
+	}
+	auto replacement = std::move(probe.children[0]);
+	op = std::move(replacement);
+}
+
+void TransferBFLinker::VisitOperator(LogicalOperator &op, bool union_branch) {
 	switch (state) {
 	case State::COLLECT_BF_CREATORS: {
 		if (TableOperatorManager::CheckLogicalCreateBF(op)) {
@@ -47,27 +129,18 @@ void TransferBFLinker::VisitOperatorInternal(LogicalOperator &op) {
 
 			for (auto &filter_plan : create_bf_op.filter_plans) {
 				bf_creators[filter_plan->plan_id] = &create_bf_op;
-			}
-			create_bf_op.min_max_to_create.resize(create_bf_op.filter_plans.size());
-			create_bf_op.min_max_applied_cols.resize(create_bf_op.filter_plans.size());
-			create_bf_op.scan_filter_columns.resize(create_bf_op.filter_plans.size());
-		}
-		break;
-	}
-	case State::LINK_BF_USERS: {
-		if (TableOperatorManager::CheckLogicalUseBF(op)) {
-			auto &bf_user = op.Cast<LogicalUseBF>();
-			auto &filter_plan = bf_user.filter_plan;
-			auto *related_creator = bf_creators[filter_plan->plan_id];
-
-			if (related_creator != nullptr) {
-				bf_user.related_create_bf = related_creator;
-				useful_creator.insert(related_creator);
+				next_plan_id = MaxValue(next_plan_id, filter_plan->plan_id + 1);
 			}
 		}
 		break;
 	}
 	case State::CLEAN_USELESS_OPERATORS: {
+		if (TableOperatorManager::CheckLogicalCreateBF(op)) {
+			auto &create_bf_op = op.Cast<LogicalCreateBF>();
+			create_bf_op.min_max_to_create.resize(create_bf_op.filter_plans.size());
+			create_bf_op.min_max_applied_cols.resize(create_bf_op.filter_plans.size());
+			create_bf_op.scan_filter_columns.resize(create_bf_op.filter_plans.size());
+		}
 		for (size_t i = 0; i < op.children.size(); i++) {
 			auto &child = op.children[i];
 			while (true) {
@@ -101,7 +174,7 @@ void TransferBFLinker::VisitOperatorInternal(LogicalOperator &op) {
 			}
 
 			bool pushed_into_scan = false;
-			if (all_numerical) {
+			if (all_numerical && (!union_branch || bf_user.use_table_filter_bf)) {
 				vector<JoinFilterPushdownColumn> columns;
 				for (auto &expr : bf_user.expressions) {
 					JoinFilterPushdownColumn column;
@@ -144,7 +217,7 @@ void TransferBFLinker::VisitOperatorInternal(LogicalOperator &op) {
 	}
 
 	for (auto &child : op.children) {
-		VisitOperatorInternal(*child);
+		VisitOperator(*child, op.type == LogicalOperatorType::LOGICAL_UNION);
 	}
 }
 

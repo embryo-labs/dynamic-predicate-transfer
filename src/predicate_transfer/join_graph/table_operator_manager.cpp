@@ -286,8 +286,8 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 	}
 }
 
-static bool IsColumnComparison(const JoinCondition &condition, ExpressionType comparison) {
-	return condition.IsComparison() && condition.GetComparisonType() == comparison &&
+static bool HasColumnOperands(const JoinCondition &condition) {
+	return condition.IsComparison() &&
 	       condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 	       condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
 }
@@ -315,7 +315,7 @@ bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
 		return false;
 	}
 	return std::any_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
-		return IsColumnComparison(condition, ExpressionType::COMPARE_EQUAL);
+		return HasColumnOperands(condition) && condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
 	});
 }
 
@@ -428,12 +428,10 @@ static bool IsTransparentForTableOp(const LogicalOperator &op) {
 		return !agg.groups.empty();
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		// Trace outer equality keys through the inputs. The join handles NULL matches itself.
+		// Each input supplies its own keys. The inner join still evaluates its comparison.
 		auto &join = op.Cast<LogicalComparisonJoin>();
 		return join.join_type == JoinType::INNER && !join.conditions.empty() &&
-		       std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
-			       return IsColumnComparison(condition, ExpressionType::COMPARE_NOT_DISTINCT_FROM);
-		       });
+		       std::all_of(join.conditions.begin(), join.conditions.end(), HasColumnOperands);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
 		// Input keys cover every matching pair. Keep the theta predicate in

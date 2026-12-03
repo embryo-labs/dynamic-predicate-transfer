@@ -102,7 +102,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 	}
 	
 
-	TransferBFLinker().LinkBFOperators(*plan);
+	TransferBFLinker().LinkBFOperators(plan);
 	return plan;
 }
 
